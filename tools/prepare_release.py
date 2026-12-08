@@ -10,7 +10,7 @@ from pathlib import Path
 import re
 
 from package import ROOT, pack, release_source
-from release_metadata import fragment_files, notes_dir, require_stable_dates
+from release_metadata import fragment_files, notes_dir, require_stable_dates, validate_notes
 from validate_package import validate
 
 
@@ -42,6 +42,7 @@ def prepare(tag, output):
         raise ValueError('Newest changelog section contains another Version header; check separators')
     if not any(line.startswith('    - ') and line[6:].strip() for line in lines):
         raise ValueError('Release changelog must contain authored entries')
+    validate_notes(changelog, version)
     require_stable_dates(info, changelog)
     # Preserve historical sections and the authors' wording. GitHub uses a text
     # block because Factorio indentation has a different meaning in Markdown.

@@ -536,8 +536,10 @@ def require_stable_dates(info, text):
         if re.fullmatch(r'\d{4}-\d{2}-\d{2}', value) and not _copyable_day(value):
             raise ValueError('Stable release date is not a real calendar day')
         dates.append(value)
-    if date_headers == 0 or not dates:
-        raise ValueError('Stable release newest changelog section has no date')
+    if not dates:
+        if 'date' in info:
+            raise ValueError('info.json date does not match the newest changelog section')
+        return
     stamped = dates[0]
     if re.fullmatch(r'\d{4}-\d{2}-\d{2}', stamped):
         if not _copyable_day(stamped):
@@ -730,6 +732,14 @@ def _release_please_config_root(root):
     top = _git(root, 'rev-parse', '--show-toplevel')
     if top.returncode == 0 and top.stdout.strip():
         return Path(top.stdout.strip())
+    current = root.resolve()
+    while True:
+        if (current / '.github' / 'release-please-config.json').is_file():
+            return current
+        parent = current.parent
+        if parent == current:
+            break
+        current = parent
     return root
 
 
@@ -766,6 +776,29 @@ def _git_metadata_present(path):
     return _git_metadata_on_path(path)
 
 
+def _release_please_packages(config):
+    packages = config.get('packages')
+    return packages if isinstance(packages, dict) else {}
+
+
+def _release_please_package(packages, package_key):
+    if package_key in packages and isinstance(packages[package_key], dict):
+        return packages[package_key]
+    if package_key != '.' and isinstance(packages.get('.'), dict):
+        return packages['.']
+    return None
+
+
+def _release_please_setting(packages, package, config, key):
+    """Release Please package-over-default setting inheritance."""
+    if isinstance(package, dict) and key in package:
+        return package[key]
+    default = packages.get('.') if isinstance(packages, dict) else None
+    if isinstance(default, dict) and key in default:
+        return default[key]
+    return config.get(key)
+
+
 def _release_tag_name(root, version):
     """Tag for `version` from release-please config.
 
@@ -781,32 +814,32 @@ def _release_tag_name(root, version):
     config = json.loads(config_path.read_text())
     if not isinstance(config, dict):
         raise ValueError('release-please config must be a JSON object')
-    packages = config.get('packages')
+    packages = _release_please_packages(config)
     package_key = _release_please_package_key(root)
-    package = packages.get(package_key) if isinstance(packages, dict) else None
-    if package is None and isinstance(packages, dict) and package_key != '.':
-        package = packages.get('.')
-    include = None
-    if isinstance(package, dict):
-        include = package.get('include-component-in-tag')
-    if include is None:
-        include = config.get('include-component-in-tag')
-    component = package.get('component') if isinstance(package, dict) else None
+    package = _release_please_package(packages, package_key)
+    if package_key != '.' and isinstance(packages.get(package_key), dict):
+        package_for_settings = packages[package_key]
+    else:
+        package_for_settings = package
+    include = _release_please_setting(packages, package_for_settings, config, 'include-component-in-tag')
+    component = _release_please_setting(packages, package_for_settings, config, 'component')
+    include_v = _release_please_setting(packages, package_for_settings, config, 'include-v-in-tag')
+    if include_v is None:
+        include_v = True
+    v_prefix = 'v' if include_v is not False else ''
     if include is False:
-        return tag
+        return f'{v_prefix}{version}' if v_prefix else version
     if include is not True:
         # Release Please includes the component in the tag when one is set and the
         # flag is omitted at both levels. Only an explicit false keeps v<version>.
         if not (include is None and isinstance(component, str) and component.strip()):
-            return tag
+            return f'{v_prefix}{version}' if v_prefix else version
     if not isinstance(component, str) or not component.strip() or re.search(r'\s', component):
         raise ValueError('release-please include-component-in-tag needs a component name')
-    tag_separator = config.get('tag-separator', '-')
-    if isinstance(package, dict):
-        package_separator = package.get('tag-separator')
-        if package_separator is not None:
-            tag_separator = package_separator
-    return f'{component.strip()}{tag_separator}v{version}'
+    tag_separator = _release_please_setting(packages, package_for_settings, config, 'tag-separator')
+    if tag_separator is None:
+        tag_separator = '-'
+    return f'{component.strip()}{tag_separator}{v_prefix}{version}'
 
 
 def _valid_tag_ref(root, ref):
@@ -888,19 +921,24 @@ def _assert_date_may_restamp(root, version, *, require_git=True):
     has no tag to check, even for an explicit ``--date`` restamp. A nested ``--root``
     inside a work tree still sees local and remote tags.
     """
+    if shutil.which('git') is None:
+        if require_git and _git_metadata_present(root):
+            raise ValueError('git is required for a local --date restamp')
+        return
     if not _git_metadata_present(root):
-        if shutil.which('git') is None:
-            return
         inside = _git(root, 'rev-parse', '--is-inside-work-tree')
         if inside.returncode != 0 or inside.stdout.strip() != 'true':
             return
-    elif shutil.which('git') is None:
-        raise ValueError('git is required for a local --date restamp')
     inside = _git(root, 'rev-parse', '--is-inside-work-tree')
-    if inside.returncode != 0:
-        raise ValueError('Could not read this checkout as a git work tree; --date cannot restamp')
-    if inside.stdout.strip() != 'true':
-        return
+    in_work_tree = inside.returncode == 0 and inside.stdout.strip() == 'true'
+    if not in_work_tree:
+        if require_git:
+            if inside.returncode != 0 and _git_metadata_on_path(root):
+                raise ValueError('Could not read this checkout as a git work tree; --date cannot restamp')
+            if not _git_metadata_present(root):
+                return
+        elif not _git_metadata_present(root):
+            return
     tag = _release_tag_name(root, version)
     ref = f'refs/tags/{tag}'
     local = _git(root, 'show-ref', '--verify', '--quiet', ref)

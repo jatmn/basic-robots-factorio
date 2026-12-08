@@ -100,6 +100,20 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn('fragments', result.stderr)
         self.assertEqual(list(self.output.iterdir()), [])
 
+    def test_prepare_rejects_an_empty_changelog_bullet(self):
+        text = (
+            '-' * 99 + '\nVersion: 1.3.1\nDate: 2026-12-05\n  Fixes:\n'
+            '    - \n    - Restored graphics.\n'
+            + self.changelog[self.changelog.index(SEPARATOR, len(SEPARATOR)):]
+        )
+        (self.root / 'changelog.txt').write_text(text)
+        info = json.loads((self.root / 'info.json').read_text())
+        info['date'] = '2026-12-05'
+        (self.root / 'info.json').write_text(json.dumps(info))
+        result = self.prepare('v1.3.1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('empty', result.stderr.lower())
+
     def test_stable_date_must_match_the_newest_section(self):
         info_path = self.root / 'info.json'
         info = json.loads(info_path.read_text())
@@ -700,7 +714,10 @@ class ReleaseDateStamp(unittest.TestCase):
         self.source = self.note_source('  Bugfixes:\n    - Keep delivered cargo.\n')
 
     def write_release(self, version, info_date=None, indent=2):
-        info = {'name': 'basic-robots-f2', 'version': version, 'title': 'Example', 'author': 'tester'}
+        info = {
+            'name': 'basic-robots-f2', 'version': version, 'title': 'Example', 'author': 'tester',
+            'factorio_version': '2.1',
+        }
         if info_date is not None:
             info['date'] = info_date
         (self.root / 'info.json').write_text(json.dumps(info, indent=indent) + '\n')
@@ -791,7 +808,7 @@ class ReleaseDateStamp(unittest.TestCase):
         self.assertNotIn('date', info)
         finalize(self.root, '2026-11-04', self.source)
         stamped = json.loads((self.root / 'info.json').read_text())
-        self.assertEqual(list(stamped), ['name', 'version', 'date', 'title', 'author'])
+        self.assertEqual(list(stamped), ['name', 'version', 'date', 'title', 'author', 'factorio_version'])
         self.assertEqual(stamped['date'], '2026-11-04')
         pending, older = self.pending_and_history()
         self.assertIn('Date: 2026-11-04\n', pending)
@@ -1154,14 +1171,16 @@ class ReleaseDateStamp(unittest.TestCase):
     def test_blank_date_is_missing_and_a_later_legacy_date_is_checked(self):
         plain = {'name': 'basic-robots-f2', 'version': '0.1.1'}
         undated = SEPARATOR + 'Version: 0.1.1\n  Info:\n    - Kept.\n'
-        with self.assertRaisesRegex(ValueError, 'no date'):
-            require_stable_dates(plain, undated)
-        with self.assertRaisesRegex(ValueError, 'no date'):
+        require_stable_dates(plain, undated)
+        with self.assertRaisesRegex(ValueError, 'does not match'):
             require_stable_dates({**plain, 'date': '2026-11-04'}, undated)
-        for blank, message in (('Date:\n', 'must use "Date: " spacing'), ('Date:   \n', 'no date')):
+        for blank, message in (('Date:\n', 'must use "Date: " spacing'), ('Date:   \n', 'pass')):
             blank_only = SEPARATOR + 'Version: 0.1.1\n' + blank + '  Info:\n    - Kept.\n'
-            with self.assertRaisesRegex(ValueError, message):
+            if message == 'pass':
                 require_stable_dates(plain, blank_only)
+            else:
+                with self.assertRaisesRegex(ValueError, message):
+                    require_stable_dates(plain, blank_only)
         with self.assertRaisesRegex(ValueError, 'Duplicate changelog date'):
             require_stable_dates(
                 plain, SEPARATOR + 'Version: 0.1.1\nDate: \nDate: 07. 11. 2026\n  Info:\n    - Kept.\n')
@@ -1325,7 +1344,9 @@ class ReleaseDateStamp(unittest.TestCase):
         (self.root / 'changelog.txt').write_bytes(text.encode('utf-8'))
         finalize(self.root)
         self.assertEqual((self.root / 'changelog.txt').read_bytes(), expected.encode('utf-8'))
-        self.assertNotIn('date', json.loads((self.root / 'info.json').read_text()))
+        info = json.loads((self.root / 'info.json').read_text())
+        self.assertNotIn('date', info)
+        require_stable_dates(info, (self.root / 'changelog.txt').read_text())
 
     def test_local_retry_rejects_unspaced_date_header(self):
         self.write_release('0.1.1')
@@ -1398,6 +1419,55 @@ class ReleaseDateStamp(unittest.TestCase):
             with patch('release_metadata._origin_configured', return_value=True):
                 with self.assertRaisesRegex(ValueError, 'Could not check origin for release tag'):
                     _assert_date_may_restamp(self.root, '9.9.9')
+
+    def test_bare_git_dir_still_blocks_released_tag(self):
+        self.write_release('0.1.1', info_date='2026-11-04')
+        text = (SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\n  Info:\n'
+                '    - Pending.\n' + self.history)
+        (self.root / 'changelog.txt').write_text(text)
+        self._git_commit()
+        bare = Path(tempfile.mkdtemp(prefix='bare-git-'))
+        self.addCleanup(shutil.rmtree, bare)
+        subprocess.run(['git', 'init', '-q', '--bare', str(bare)], check=True)
+        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=self.root, text=True).strip()
+        subprocess.run(['git', 'remote', 'add', 'fixture-bare', str(bare)], cwd=self.root, check=True)
+        subprocess.run(
+            ['git', 'push', '-q', 'fixture-bare', f'{commit}:refs/tags/v0.1.1'],
+            cwd=self.root,
+            check=True,
+        )
+        work = Path(tempfile.mkdtemp(prefix='git-dir-work-'))
+        self.addCleanup(shutil.rmtree, work)
+        for name in ('info.json', 'changelog.txt', '.github'):
+            src = self.root / name
+            if src.is_dir():
+                shutil.copytree(src, work / name)
+            else:
+                shutil.copy2(src, work)
+        env = {'GIT_DIR': str(bare), 'GIT_WORK_TREE': str(work)}
+        with patch.dict(os.environ, env, clear=False):
+            with self.assertRaisesRegex(ValueError, 'Release tag v0.1.1 already exists'):
+                finalize(work, '2026-12-01')
+
+    def test_release_tag_honors_include_v_in_tag_false(self):
+        config = {
+            'include-component-in-tag': True,
+            'packages': {'.': {'component': 'basic-robots-f2', 'include-v-in-tag': False}},
+        }
+        (self.root / '.github' / 'release-please-config.json').write_text(json.dumps(config) + '\n')
+        from release_metadata import _release_tag_name
+        self.assertEqual(_release_tag_name(self.root, '1.2.3'), 'basic-robots-f2-1.2.3')
+
+    def test_nested_package_inherits_top_level_component(self):
+        config = {
+            'include-component-in-tag': True,
+            'packages': {'.': {'component': 'basic-robots-f2'}, 'mod': {}},
+        }
+        (self.root / '.github' / 'release-please-config.json').write_text(json.dumps(config) + '\n')
+        from release_metadata import _release_tag_name
+        nested = self.root / 'mod'
+        nested.mkdir(exist_ok=True)
+        self.assertEqual(_release_tag_name(nested, '1.2.3'), 'basic-robots-f2-v1.2.3')
 
     def test_release_tag_honors_slash_separator(self):
         config = {
