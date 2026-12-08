@@ -79,14 +79,16 @@ class ReleaseTests(unittest.TestCase):
         (self.root / 'info.json').write_text(json.dumps(info))
         (self.root / '.github/.release-please-manifest.json').write_text('{".": "1.3.2"}')
         (self.root / '.github/version.txt').write_text('1.3.2')
+        info['date'] = '2026-12-05'
+        (self.root / 'info.json').write_text(json.dumps(info))
         (self.root / 'changelog.txt').write_text(
-            '-' * 99 + '\nVersion: 1.3.2\n  Fixes:\n    - Next fix.\n' + self.changelog)
+            '-' * 99 + '\nVersion: 1.3.2\nDate: 2026-12-05\n  Fixes:\n    - Next fix.\n' + self.changelog)
         result = self.prepare('v1.3.2')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.output / 'basic-robots-f2_1.3.2.zip').exists())
         self.assertEqual(
             (self.output / 'release-notes.md').read_text(),
-            '```text\nVersion: 1.3.2\n  Fixes:\n    - Next fix.\n```\n',
+            '```text\nVersion: 1.3.2\nDate: 2026-12-05\n  Fixes:\n    - Next fix.\n```\n',
         )
 
     def test_unfinalized_fragments_stop_before_build(self):
@@ -1152,24 +1154,27 @@ class ReleaseDateStamp(unittest.TestCase):
     def test_blank_date_is_missing_and_a_later_legacy_date_is_checked(self):
         plain = {'name': 'basic-robots-f2', 'version': '0.1.1'}
         undated = SEPARATOR + 'Version: 0.1.1\n  Info:\n    - Kept.\n'
-        require_stable_dates(plain, undated)
-        with self.assertRaisesRegex(ValueError, 'does not match'):
+        with self.assertRaisesRegex(ValueError, 'no date'):
+            require_stable_dates(plain, undated)
+        with self.assertRaisesRegex(ValueError, 'no date'):
             require_stable_dates({**plain, 'date': '2026-11-04'}, undated)
-        for blank in ('Date:\n', 'Date:   \n'):
+        for blank, message in (('Date:\n', 'must use "Date: " spacing'), ('Date:   \n', 'no date')):
             blank_only = SEPARATOR + 'Version: 0.1.1\n' + blank + '  Info:\n    - Kept.\n'
-            require_stable_dates(plain, blank_only)
-            with self.assertRaisesRegex(ValueError, 'does not match'):
-                require_stable_dates({**plain, 'date': '2026-11-04'}, blank_only)
+            with self.assertRaisesRegex(ValueError, message):
+                require_stable_dates(plain, blank_only)
+        with self.assertRaisesRegex(ValueError, 'Duplicate changelog date'):
+            require_stable_dates(
+                plain, SEPARATOR + 'Version: 0.1.1\nDate: \nDate: 07. 11. 2026\n  Info:\n    - Kept.\n')
         require_stable_dates(
-            plain, SEPARATOR + 'Version: 0.1.1\nDate:\nDate: 07. 11. 2026\n  Info:\n    - Kept.\n')
+            plain, SEPARATOR + 'Version: 0.1.1\nDate: 07. 11. 2026\n  Info:\n    - Kept.\n')
         with self.assertRaisesRegex(ValueError, 'does not match'):
             require_stable_dates(
                 {**plain, 'date': '2026-11-07'},
-                SEPARATOR + 'Version: 0.1.1\nDate:\nDate: 07. 11. 2026\n  Info:\n    - Kept.\n')
+                SEPARATOR + 'Version: 0.1.1\nDate: 07. 11. 2026\n  Info:\n    - Kept.\n')
         require_stable_dates(
             {**plain, 'date': '2026-11-07'},
-            SEPARATOR + 'Version: 0.1.1\nDate:\nDate: 2026-11-07\n  Info:\n    - Kept.\n')
-        with self.assertRaisesRegex(ValueError, 'not a real calendar day'):
+            SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-07\n  Info:\n    - Kept.\n')
+        with self.assertRaisesRegex(ValueError, 'Duplicate changelog date'):
             require_stable_dates(
                 {**plain, 'date': '2026-11-04'},
                 SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\nDate: 2026-02-30\n  Info:\n    - Kept.\n')
@@ -1310,6 +1315,115 @@ class ReleaseDateStamp(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Release tag basic-robots-f2-v0.1.1 already exists'):
             finalize(self.root, '2031-04-05')
         self.assertIn('Date: 2026-11-04\n', (self.root / 'changelog.txt').read_text())
+
+    def test_local_retry_strips_blank_date_preserves_crlf_history(self):
+        self.write_release('0.1.1', info_date='2026-11-04')
+        crlf_older = (SEPARATOR + 'Version: 0.1.0\r\nDate: 2020-01-15\r\n  Info:\r\n'
+                      '    - First release.\r\n')
+        text = (SEPARATOR + 'Version: 0.1.1\nDate:\n  Info:\n    - Pending.\n' + crlf_older)
+        expected = (SEPARATOR + 'Version: 0.1.1\n  Info:\n    - Pending.\n' + crlf_older)
+        (self.root / 'changelog.txt').write_bytes(text.encode('utf-8'))
+        finalize(self.root)
+        self.assertEqual((self.root / 'changelog.txt').read_bytes(), expected.encode('utf-8'))
+        self.assertNotIn('date', json.loads((self.root / 'info.json').read_text()))
+
+    def test_local_retry_rejects_unspaced_date_header(self):
+        self.write_release('0.1.1')
+        text = (SEPARATOR + 'Version: 0.1.1\nDate:2026-11-04\n  Info:\n'
+                '    - Kept.\n' + self.history)
+        (self.root / 'changelog.txt').write_text(text)
+        with self.assertRaisesRegex(ValueError, 'Stable release date header must use'):
+            finalize(self.root)
+
+    def test_local_retry_rejects_a_newest_section_without_entries(self):
+        self.write_release('0.1.1', info_date='2026-11-04')
+        text = (SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\n' + self.history)
+        (self.root / 'changelog.txt').write_text(text)
+        with self.assertRaisesRegex(ValueError, 'must contain entries'):
+            finalize(self.root)
+
+    def test_stable_packaging_rejects_an_empty_bullet_with_a_valid_sibling(self):
+        from release_metadata import validate_notes
+        text = (SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\n  Info:\n'
+                '    - \n    - Kept.\n' + self.history)
+        with self.assertRaisesRegex(ValueError, 'Changelog entry is empty'):
+            validate_notes(text, '0.1.1')
+
+    def test_implicit_finalize_skips_git_when_metadata_absent(self):
+        work = Path(tempfile.mkdtemp(prefix='no-git-finalize-'))
+        self.addCleanup(shutil.rmtree, work)
+        shutil.copytree(self.root, work, dirs_exist_ok=True)
+        shutil.rmtree(work / '.git', ignore_errors=True)
+        finalize(work)
+
+    def test_explicit_date_restamp_without_git_or_metadata(self):
+        lonely = self.root.parent / 'no-git-mod'
+        shutil.rmtree(lonely, ignore_errors=True)
+        shutil.copytree(self.root, lonely)
+        shutil.rmtree(lonely / '.git', ignore_errors=True)
+        self.addCleanup(shutil.rmtree, lonely, ignore_errors=True)
+        self.write_release('0.1.1', info_date='2026-11-04')
+        text = (SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\n  Info:\n'
+                '    - Pending.\n' + self.history)
+        (lonely / 'changelog.txt').write_text(text)
+        with patch.dict(os.environ, {'PATH': '/usr/bin:/bin'}, clear=False):
+            with patch('release_metadata.shutil.which', return_value=None):
+                finalize(lonely, '2026-12-08')
+        self.assertIn('Date: 2026-12-08\n', (lonely / 'changelog.txt').read_text())
+
+    def test_git_metadata_present_treats_whitespace_git_dir_as_configured(self):
+        from release_metadata import _git_metadata_present
+        lonely = Path('/no/such/release/root')
+        with patch.dict(os.environ, {'GIT_DIR': ' '}, clear=False):
+            self.assertTrue(_git_metadata_present(lonely))
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertFalse(_git_metadata_present(lonely))
+
+    def test_origin_lookup_uses_a_timeout(self):
+        from release_metadata import _GitRun, _git
+        with patch('release_metadata.subprocess.run') as run:
+            run.return_value = _GitRun((), 0, '', '')
+            _git(self.root, 'ls-remote', '--exit-code', 'origin', 'refs/tags/v0.0.1', timeout=30)
+            self.assertEqual(run.call_args.kwargs['timeout'], 30)
+
+    def test_origin_tag_lookup_timeout_is_controlled(self):
+        from release_metadata import _GitRun, _assert_date_may_restamp, _git
+        self._git_commit()
+        with patch('release_metadata._git') as git_mock:
+            def side_effect(root, *args, timeout=None):
+                if args[:2] == ('ls-remote', '--exit-code'):
+                    return _GitRun((), 124, '', 'timed out')
+                return _git(root, *args, timeout=timeout)
+            git_mock.side_effect = side_effect
+            with patch('release_metadata._origin_configured', return_value=True):
+                with self.assertRaisesRegex(ValueError, 'Could not check origin for release tag'):
+                    _assert_date_may_restamp(self.root, '9.9.9')
+
+    def test_release_tag_honors_slash_separator(self):
+        config = {
+            'include-component-in-tag': True,
+            'tag-separator': '/',
+            'packages': {'.': {'component': 'basic-robots-f2'}},
+        }
+        (self.root / '.github' / 'release-please-config.json').write_text(json.dumps(config) + '\n')
+        from release_metadata import _release_tag_name
+        self.assertEqual(_release_tag_name(self.root, '1.2.3'), 'basic-robots-f2/v1.2.3')
+
+    def test_blank_date_header_allows_fragment_fold(self):
+        from release_metadata import stamp_current_section
+        current = (SEPARATOR + 'Version: 0.1.1\nDate:   \n  Info:\n'
+                   '    - Existing note.\n' + self.history)
+        folded = stamp_current_section(current, '  Bugfixes:\n    - Added.\n', '2026-12-07')
+        self.assertIn('Date: 2026-12-07\n', folded)
+        self.assertIn('    - Added.\n', folded)
+
+
+class FragmentGrammarTests(unittest.TestCase):
+    def test_trailing_empty_category_is_rejected(self):
+        from changelog import entries
+        with self.assertRaisesRegex(ValueError, 'empty category Changes'):
+            list(entries('  Info:\n    - Kept.\n  Changes:\n', 'trailing.txt'))
+
 
 if __name__ == '__main__':
     unittest.main()
