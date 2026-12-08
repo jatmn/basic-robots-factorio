@@ -135,22 +135,52 @@ jobs:
           bash tools/require_unchanged_draft.sh
           gh release edit "$TAG" --notes-file build/dist/release-notes.md --draft=false
 
-      - name: Checkout main for player notes
+      # Run after publication so the next PR sees the newly published version.
+      # A rerun keeps its original GITHUB_SHA while Release Please checks out
+      # current main and would refresh the release branch. Check first. A
+      # failed ls-remote fails the job; a moved tip skips the update.
+      # The release-creating step does not leave a checkout, so compare origin
+      # from this one.
+      - name: Checkout main to compare its tip
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-
-      # Run after publication so the next PR sees the newly published version.
+      - name: Stop when this run is no longer the main tip
+        id: tip
+        run: |
+          read_main_tip() {
+            local output
+            if ! output="$(git ls-remote --exit-code origin refs/heads/main)"; then
+              echo "::error::Could not read origin/main (git ls-remote failed)." >&2
+              exit 1
+            fi
+            printf '%s\n' "${output%%$'\t'*}"
+          }
+          main="$(read_main_tip)"
+          if [ "$main" != "$GITHUB_SHA" ]; then
+            echo "::notice::Main advanced. The newer main run will prepare its notes."
+            echo "current=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "current=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: googleapis/release-please-action@5c625bfb5d1ff62eadeeb3772007f7f66fdcf071 # v4.4.1
         id: propose
+        if: steps.tip.outputs.current == 'true'
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN || github.token }}
           target-branch: main
           config-file: .github/release-please-config.json
           manifest-file: .github/.release-please-manifest.json
           skip-github-release: true
+
+      - name: Checkout main for player notes
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
 
       - name: Finalize player notes on the verified release branch
         id: finalize
@@ -159,7 +189,18 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PROPOSAL_NUMBER: ${{ steps.propose.outputs.prs_created == 'true' && fromJSON(steps.propose.outputs.pr).number || '' }}
         run: |
-          main="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          # This step's shell is bash -e, without relying on pipefail, so a failed
+          # ls-remote must be checked before its output is cut. Only a successful
+          # lookup whose SHA differs from this run is the stale-run notice.
+          read_main_tip() {
+            local output
+            if ! output="$(git ls-remote --exit-code origin refs/heads/main)"; then
+              echo "::error::Could not read origin/main (git ls-remote failed)." >&2
+              exit 1
+            fi
+            printf '%s\n' "${output%%$'\t'*}"
+          }
+          main="$(read_main_tip)"
           if [ "$main" != "$GITHUB_SHA" ]; then
             echo "::notice::Main advanced. The newer main run will prepare its notes."
             exit 0
@@ -211,7 +252,44 @@ jobs:
           done < "$RUNNER_TEMP/release-diff"
           tree="$RUNNER_TEMP/release-pr"
           git worktree add --detach "$tree" "$head"
-          source="$PWD"
+          # An older run whose commit is no longer the tip of main must not
+          # copy that commit's notes onto a release branch refreshed from later main.
+          main="$(read_main_tip)"
+          if [ "$main" != "$GITHUB_SHA" ]; then
+            echo "::notice::Main advanced. The newer main run will prepare its notes."
+            exit 0
+          fi
+          # Copy main's notes as ordinary files. Skip placeholders. The release
+          # branch's copies are not the notes that get folded. NUL records keep
+          # a Git-quoted name such as café.txt intact. The listing is a checked
+          # file: process substitution would hide a failed ls-tree and look like
+          # an empty note set. Both regular blob modes are notes.
+          notes="$RUNNER_TEMP/player-notes"
+          rm -rf "$notes"
+          mkdir -p "$notes/changelog/unreleased"
+          git show "$GITHUB_SHA:changelog.txt" > "$notes/changelog.txt"
+          git show "$GITHUB_SHA:info.json" > "$notes/info.json"
+          if ! git ls-tree -r -z "$GITHUB_SHA" -- changelog/unreleased > "$RUNNER_TEMP/player-note-list"; then
+            echo "::error::Could not list player notes (git ls-tree failed)." >&2
+            exit 1
+          fi
+          while IFS= read -r -d '' entry; do
+            [ -n "$entry" ] || continue
+            mode="${entry%%$'\t'*}"
+            path="${entry#*$'\t'}"
+            case "$path" in
+              changelog/unreleased/README.md | changelog/unreleased/.gitkeep) continue ;;
+              changelog/unreleased/*.txt) ;;
+              *) echo "::error::Unexpected player-note path: $path"; exit 1 ;;
+            esac
+            case "$mode" in
+              '100644 blob '* | '100755 blob '*) ;;
+              *) echo "::error::Player notes must be a regular file: $path"; exit 1 ;;
+            esac
+            mkdir -p "$notes/$(dirname "$path")"
+            git show "$GITHUB_SHA:$path" > "$notes/$path"
+          done < "$RUNNER_TEMP/player-note-list"
+          source="$notes"
           cd "$tree"
           # Last refresh wins. finalize writes today in the configured timezone
           # (America/Los_Angeles unless tools/release-metadata.json overrides it)
@@ -234,7 +312,16 @@ jobs:
           EXPECTED_HEAD: ${{ steps.finalize.outputs.head }}
         run: |
           cd "$RUNNER_TEMP/release-pr"
-          main="$(git ls-remote --exit-code origin refs/heads/main | cut -f1)"
+          # A failed ls-remote must fail the job. Do not mask it with a pipe or cut.
+          read_main_tip() {
+            local output
+            if ! output="$(git ls-remote --exit-code origin refs/heads/main)"; then
+              echo "::error::Could not read origin/main (git ls-remote failed)." >&2
+              exit 1
+            fi
+            printf '%s\n' "${output%%$'\t'*}"
+          }
+          main="$(read_main_tip)"
           if [ "$main" != "$GITHUB_SHA" ]; then
             echo "::notice::Main advanced. The newer main run will prepare its notes."
             exit 0

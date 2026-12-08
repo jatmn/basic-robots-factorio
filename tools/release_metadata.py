@@ -29,6 +29,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import tempfile
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -153,6 +154,91 @@ def split_notes(text):
     if any(_date_line_value(line) is not None for line in notes.splitlines()):
         raise ValueError('Unreleased notes must not have a date')
     return notes, separator + history
+
+
+def validate_notes(text, expected):
+    """Check the newest section's Factorio changelog grammar.
+
+    One entry is the bullet plus its continuation lines. Two entries may share a
+    wrapped line. A repeated whole entry is rejected. A category needs an entry.
+    Older published sections are not relinted, so historical date text stays as
+    recorded.
+    """
+    normalized = _as_lf(text)
+    if not normalized.startswith(SEPARATOR):
+        raise ValueError('Changelog needs 99-dash section separators')
+    sections = []
+    rest = normalized
+    while rest:
+        if not rest.startswith(SEPARATOR):
+            raise ValueError('Changelog needs 99-dash section separators')
+        body, separator, tail = _split_on_separator(rest[len(SEPARATOR):])
+        sections.append(body)
+        rest = separator + tail if separator else ''
+    if not sections:
+        raise ValueError('Changelog needs 99-dash section separators')
+    section = sections[0]
+    lines = section.splitlines()
+    if not lines or not lines[0].startswith('Version: '):
+        raise ValueError('A version must immediately follow each separator')
+    version = version_parts(lines.pop(0)[9:])
+    if version != version_parts(expected):
+        raise ValueError('Changelog top version does not match info.json')
+    if len(sections) > 1:
+        older_lines = sections[1].splitlines()
+        if older_lines and older_lines[0].startswith('Version: '):
+            try:
+                older_version = version_parts(older_lines[0][9:])
+            except ValueError:
+                older_version = None
+            if older_version is not None and version <= older_version:
+                raise ValueError('Changelog versions must be unique and newest first')
+    category, has_entry, has_date, entries_seen = None, False, False, set()
+    current = None
+
+    def close_entry():
+        # One logical entry is the bullet plus its continuation lines. Two
+        # entries may share a wrapped continuation without being duplicates.
+        nonlocal current
+        if current is None:
+            return
+        key = (category, tuple(current))
+        if key in entries_seen:
+            raise ValueError('Duplicate changelog entry')
+        entries_seen.add(key)
+        current = None
+
+    for line in lines:
+        if '\t' in line or line.rstrip() != line:
+            raise ValueError('Changelog contains tabs or trailing whitespace')
+        if not line:
+            continue
+        if _date_line_value(line) is not None:
+            # Factorio accepts Date:2026-12-07 as well as Date: 2026-12-07.
+            close_entry()
+            if has_date:
+                raise ValueError('Duplicate changelog date')
+            has_date = True
+        elif re.fullmatch(r'  \S.*:', line):
+            close_entry()
+            if category is not None and not has_entry:
+                raise ValueError('Changelog category has no entry')
+            category, has_entry = line[2:-1], False
+        elif line.startswith('    - '):
+            if category is None:
+                raise ValueError('Changelog entry lacks a category or preceding entry')
+            close_entry()
+            current = [line]
+            has_entry = True
+        elif line.startswith('      '):
+            if category is None or not has_entry or current is None:
+                raise ValueError('Changelog entry lacks a category or preceding entry')
+            current.append(line)
+        else:
+            raise ValueError('Invalid changelog line')
+    close_entry()
+    if category is not None and not has_entry:
+        raise ValueError('Changelog category has no entry')
 
 
 def notes_dir(root, layout=None):
@@ -339,15 +425,30 @@ def clear_info_date(root, layout=None):
 def require_stable_dates(info, text):
     """A stable package's info.json date must agree with its newest changelog section.
 
-    A real YYYY-MM-DD on that section must be in info.json and match. Other date
-    text Factorio accepts stays in the changelog and must not be paired with an
-    info.json date. Older sections are not rewritten or relinted.
+    Every Date line in that section is checked. A header with no text, or only
+    spaces, is missing, the same as no header. A real YYYY-MM-DD must equal
+    info.json. An impossible YYYY-MM-DD is not a date. Other date text Factorio
+    accepts stays in the changelog and must not be paired with an info.json date.
+    A section with no date keeps that rule. A later nonempty legacy date, such as
+    07. 11. 2026, still goes through these checks. Older sections are not
+    rewritten or relinted.
     """
     normalized = _as_lf(text) if isinstance(text, str) else ''
     if not isinstance(text, str) or not normalized.startswith(SEPARATOR):
         raise ValueError('Changelog must begin with the Factorio 99-dash separator')
     section, _separator, _older = _split_on_separator(normalized[len(SEPARATOR):])
-    stamped = _section_day(section)
+    dates = []
+    for line in section.splitlines():
+        value = _date_line_value(line)
+        if not value:
+            # Date: and Date: followed only by spaces are missing, same as no header.
+            # A later nonempty line, including legacy text such as 07. 11. 2026,
+            # is the date the usual checks see.
+            continue
+        if re.fullmatch(r'\d{4}-\d{2}-\d{2}', value) and not _copyable_day(value):
+            raise ValueError('Stable release date is not a real calendar day')
+        dates.append(value)
+    stamped = dates[0] if dates else None
     if _copyable_day(stamped):
         if info.get('date') != stamped:
             raise ValueError('info.json date does not match the newest changelog section')
@@ -499,6 +600,79 @@ def stamp_current_section(text, notes, day):
     return SEPARATOR + version_line + '\n' + f'Date: {day}\n' + body + older
 
 
+def _release_tag_name(root, version):
+    """Tag for `version` from release-please config.
+
+    This repo sets include-component-in-tag to false, so the tag is v<version>,
+    the same form the release workflow publishes. A config that includes the
+    component uses <component>-v<version>.
+    """
+    tag = f'v{version}'
+    config_path = Path(root) / '.github' / 'release-please-config.json'
+    if not config_path.is_file():
+        return tag
+    config = json.loads(config_path.read_text())
+    if not isinstance(config, dict):
+        raise ValueError('release-please config must be a JSON object')
+    packages = config.get('packages')
+    package = packages.get('.') if isinstance(packages, dict) else None
+    if not isinstance(package, dict) or package.get('include-component-in-tag') is not True:
+        return tag
+    component = package.get('component')
+    if not isinstance(component, str) or not re.fullmatch(r'[A-Za-z0-9_-]+', component):
+        raise ValueError('release-please include-component-in-tag needs a component name')
+    return f'{component}-v{version}'
+
+
+def _git(root, *args):
+    return subprocess.run(
+        ['git', '-C', str(root), *args],
+        capture_output=True, text=True,
+    )
+
+
+def _assert_date_may_restamp(root, version):
+    """Refuse a local --date restamp once this version's release tag exists.
+
+    The release workflow never passes --date. A directory with no .git entry
+    has no tag to check. A checkout that has one but cannot be read refuses.
+    """
+    probe = _git(root, 'rev-parse', '--show-toplevel')
+    if probe.returncode != 0:
+        git_entry = Path(root) / '.git'
+        if git_entry.is_symlink() or git_entry.exists():
+            raise ValueError('Could not read this checkout as a git work tree; --date cannot restamp')
+        return
+    if Path(probe.stdout.strip()).resolve() != Path(root).resolve():
+        return
+    tag = _release_tag_name(root, version)
+    ref = f'refs/tags/{tag}'
+    local = _git(root, 'show-ref', '--verify', '--quiet', ref)
+    if local.returncode == 0:
+        raise ValueError(
+            f'Release tag {tag} already exists; --date cannot restamp a version that has been released'
+        )
+    if local.returncode != 1:
+        raise ValueError(f'Could not check local release tag {tag}')
+    remotes = _git(root, 'remote')
+    if remotes.returncode != 0:
+        raise ValueError(f'Could not list git remotes while checking release tag {tag}')
+    if 'origin' not in remotes.stdout.split():
+        return
+    remote = _git(root, 'ls-remote', '--exit-code', 'origin', ref)
+    if remote.returncode == 2:
+        return
+    if remote.returncode != 0:
+        raise ValueError(f'Could not check origin for release tag {tag}')
+    for line in remote.stdout.splitlines():
+        found = line.split('\t', 1)[1] if '\t' in line else ''
+        if found == ref or found == ref + '^{}':
+            raise ValueError(
+                f'Release tag {tag} exists on origin; --date cannot restamp a version that has been released'
+            )
+    raise ValueError(f'Could not check origin for release tag {tag}')
+
+
 def finalize(root, day=None, source=None, now=None, layout=None):
     """Write the pending section. `day` wins; otherwise `now` (or the current instant) supplies the configured day."""
     layout = layout or LAYOUT
@@ -506,6 +680,8 @@ def finalize(root, day=None, source=None, now=None, layout=None):
     info = read_info(root, layout)
     explicit_day = day is not None
     day = pacific_today(now, layout['timezone']) if day is None else date.fromisoformat(day).isoformat()
+    if explicit_day:
+        _assert_date_may_restamp(root, info['version'])
     path = root / layout['changelog']
     text = _read_kept(path)
     normalized = _as_lf(text)
@@ -521,9 +697,11 @@ def finalize(root, day=None, source=None, now=None, layout=None):
             return
         # A retry with no explicit day copies a prepared YYYY-MM-DD into info.json
         # and does not pick a new day. Any other date text stays in the changelog.
-        # A stale info.json date is removed so packaging agrees.
+        # A stale info.json date is removed so packaging agrees. The changelog
+        # bytes stay, but they still have to pass before info.json or fragments change.
         section, _separator, _older = _split_on_separator(normalized[len(header):])
         stamped = _section_day(section)
+        validate_notes(normalized, info['version'])
         if _copyable_day(stamped):
             write_info_date(root, stamped, layout)
         else:
