@@ -46,6 +46,7 @@ def validate(output):
     expected = {
         file for file in tracked if file
         and Path(file).parts[0] not in {'tests', 'tools', 'docs', 'portal', 'AGENTS.md', 'CONTRIBUTING.md'}
+        and Path(file).parts[:2] != ('changelog', 'unreleased')
         and not any(part.startswith('.') or part in {'build', '__pycache__'} for part in Path(file).parts)
     }
     required = {

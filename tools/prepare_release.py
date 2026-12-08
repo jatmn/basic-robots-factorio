@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
-"""Check release versions, build the installable ZIP and extract authored notes."""
+"""Check release versions, build the installable ZIP and extract authored notes.
+
+Player notes and the release date are written by tools/release_metadata.py
+before this command runs. The ZIP is built from those committed files.
+"""
 import argparse
 import json
 from pathlib import Path
 import re
 
 from package import ROOT, pack, release_source
+from release_metadata import fragment_files, notes_dir, require_stable_dates
 from validate_package import validate
 
 
@@ -22,6 +27,8 @@ def prepare(tag, output):
         raise ValueError('Tag, info.json, Release Please manifest and version file must agree')
     if info['factorio_version'] != '2.1':
         raise ValueError('This release workflow targets Factorio 2.1')
+    if fragment_files(notes_dir(ROOT)):
+        raise ValueError('Finalize and remove player changelog fragments before building a release')
 
     changelog = release_source('changelog.txt').read_text()
     sections = re.split(r'^-{99}\n', changelog, flags=re.MULTILINE)
@@ -35,6 +42,7 @@ def prepare(tag, output):
         raise ValueError('Newest changelog section contains another Version header; check separators')
     if not any(line.startswith('    - ') and line[6:].strip() for line in lines):
         raise ValueError('Release changelog must contain authored entries')
+    require_stable_dates(info, changelog)
     # Preserve historical sections and the authors' wording. GitHub uses a text
     # block because Factorio indentation has a different meaning in Markdown.
     fence = '`' * max(3, max((len(m[0]) + 1 for m in re.finditer(r'`+', section)), default=3))

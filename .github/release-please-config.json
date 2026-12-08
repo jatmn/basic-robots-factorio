@@ -17,7 +17,7 @@
           "jsonpath": "$.version"
         }
       ],
-      "pull-request-footer": "Keep this PR in draft while the release is in progress. Authors maintain changelog.txt; its newest section must match this release version. Mark ready and merge only when ready to publish. The release workflow builds and validates the installable ZIP before publishing."
+      "pull-request-footer": "Keep this PR in draft while the release is in progress. Player notes belong in changelog/unreleased fragments; the release workflow folds them into changelog.txt and stamps the pending date. Do not hand-edit changelog.txt. Mark ready and merge only when ready to publish. The release workflow builds and validates the installable ZIP before publishing."
     }
   }
 }
