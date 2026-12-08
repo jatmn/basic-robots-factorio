@@ -789,13 +789,10 @@ def _release_please_package(packages, package_key):
     return None
 
 
-def _release_please_setting(packages, package, config, key):
+def _release_please_setting(package, config, key):
     """Release Please package-over-default setting inheritance."""
     if isinstance(package, dict) and key in package:
         return package[key]
-    default = packages.get('.') if isinstance(packages, dict) else None
-    if isinstance(default, dict) and key in default:
-        return default[key]
     return config.get(key)
 
 
@@ -816,14 +813,13 @@ def _release_tag_name(root, version):
         raise ValueError('release-please config must be a JSON object')
     packages = _release_please_packages(config)
     package_key = _release_please_package_key(root)
-    package = _release_please_package(packages, package_key)
-    if package_key != '.' and isinstance(packages.get(package_key), dict):
-        package_for_settings = packages[package_key]
+    if isinstance(packages, dict) and package_key in packages and isinstance(packages[package_key], dict):
+        package = packages[package_key]
     else:
-        package_for_settings = package
-    include = _release_please_setting(packages, package_for_settings, config, 'include-component-in-tag')
-    component = _release_please_setting(packages, package_for_settings, config, 'component')
-    include_v = _release_please_setting(packages, package_for_settings, config, 'include-v-in-tag')
+        package = _release_please_package(packages, package_key) or {}
+    include = _release_please_setting(package, config, 'include-component-in-tag')
+    component = _release_please_setting(package, config, 'component')
+    include_v = _release_please_setting(package, config, 'include-v-in-tag')
     if include_v is None:
         include_v = True
     v_prefix = 'v' if include_v is not False else ''
@@ -836,7 +832,7 @@ def _release_tag_name(root, version):
             return f'{v_prefix}{version}' if v_prefix else version
     if not isinstance(component, str) or not component.strip() or re.search(r'\s', component):
         raise ValueError('release-please include-component-in-tag needs a component name')
-    tag_separator = _release_please_setting(packages, package_for_settings, config, 'tag-separator')
+    tag_separator = _release_please_setting(package, config, 'tag-separator')
     if tag_separator is None:
         tag_separator = '-'
     return f'{component.strip()}{tag_separator}{v_prefix}{version}'

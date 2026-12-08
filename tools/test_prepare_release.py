@@ -1461,13 +1461,27 @@ class ReleaseDateStamp(unittest.TestCase):
     def test_nested_package_inherits_top_level_component(self):
         config = {
             'include-component-in-tag': True,
-            'packages': {'.': {'component': 'basic-robots-f2'}, 'mod': {}},
+            'component': 'basic-robots-f2',
+            'packages': {'.': {}, 'mod': {}},
         }
         (self.root / '.github' / 'release-please-config.json').write_text(json.dumps(config) + '\n')
         from release_metadata import _release_tag_name
         nested = self.root / 'mod'
         nested.mkdir(exist_ok=True)
         self.assertEqual(_release_tag_name(nested, '1.2.3'), 'basic-robots-f2-v1.2.3')
+
+    def test_nested_package_ignores_root_package_tag_opt_out(self):
+        config = {
+            'include-component-in-tag': True,
+            'component': 'nested',
+            'packages': {'.': {'include-component-in-tag': False}, 'mod': {}},
+        }
+        (self.root / '.github' / 'release-please-config.json').write_text(json.dumps(config) + '\n')
+        from release_metadata import _release_tag_name
+        nested = self.root / 'mod'
+        nested.mkdir(exist_ok=True)
+        self.assertEqual(_release_tag_name(nested, '1.2.3'), 'nested-v1.2.3')
+        self.assertEqual(_release_tag_name(self.root, '1.2.3'), 'v1.2.3')
 
     def test_release_tag_honors_slash_separator(self):
         config = {
