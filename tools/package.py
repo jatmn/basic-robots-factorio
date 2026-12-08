@@ -37,6 +37,8 @@ def pack(output):
             relative = Path(file)
             if relative.parts[0] in {'tests', 'tools', 'docs', 'portal', 'AGENTS.md', 'CONTRIBUTING.md'}:
                 continue
+            if len(relative.parts) >= 2 and relative.parts[:2] == ('changelog', 'unreleased'):
+                continue
             if any(part.startswith('.') or part in {'build', '__pycache__'} for part in relative.parts):
                 continue
             source = release_source(file)

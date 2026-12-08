@@ -18,7 +18,8 @@ def classify(paths):
         if path.endswith('.py') or path in {'.ruff.toml', '.github/workflows/python.yml'}:
             checks['python'] = True
         if path in {'.github/release-please-config.json',
-                    '.github/.release-please-manifest.json', '.github/version.txt'}:
+                    '.github/.release-please-manifest.json', '.github/version.txt',
+                    'tools/release-metadata.json'}:
             checks['python'] = True
         if path.startswith('portal/') or path == 'tools/require_unchanged_draft.sh':
             checks['python'] = True

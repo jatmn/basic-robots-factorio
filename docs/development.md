@@ -59,7 +59,7 @@ python3 tools/validate_package.py
 
 Format a Lua file with `stylua --config-path .stylua.toml <file>`. `tools/package.py`
 builds `build/dist/basic-robots-f2_<version>.zip` and `SHA256SUMS` from tracked release sources;
-hidden files, `docs/`, `portal/` and `tools/` never ship. CI attaches the ZIP for seven days.
+hidden files, `docs/`, `portal/`, `tools/`, and `changelog/unreleased/` never ship. CI attaches the ZIP for seven days.
 
 These checks do not load Factorio. Validate gameplay changes in the game itself; see
 [releases](releases.md) for the release process. The separate [Pullfrog workflow](pullfrog.md)

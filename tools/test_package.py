@@ -152,6 +152,20 @@ class PackageSourceTests(unittest.TestCase):
                 }, existing)
                 self.assertNotEqual(result.returncode, 0, result.stdout)
 
+    def test_unreleased_notes_are_not_packaged(self):
+        notes = self.root / 'changelog/unreleased'
+        notes.mkdir(parents=True)
+        (notes / 'fix.txt').write_text('  Bugfixes:\n    - Pending.\n')
+        (notes / 'README.md').write_text('instructions\n')
+        self.git('add', 'changelog')
+        built = self.tool('package.py')
+        self.assertEqual(built.returncode, 0, built.stderr)
+        validated = self.tool('validate_package.py')
+        self.assertEqual(validated.returncode, 0, validated.stderr)
+        with zipfile.ZipFile(self.output / 'basic-robots-f2_1.2.9.zip') as package:
+            self.assertFalse(any('unreleased' in name for name in package.namelist()))
+            self.assertIn('basic-robots-f2_1.2.9/changelog.txt', package.namelist())
+
 
 if __name__ == '__main__':
     unittest.main()
