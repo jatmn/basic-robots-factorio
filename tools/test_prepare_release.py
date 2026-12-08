@@ -17,6 +17,13 @@ from release_metadata import LAYOUT, SEPARATOR, finalize, require_stable_dates
 from test_package import PackageSourceTests
 
 
+def check_real_changelog_history(root):
+    from release_metadata import _newest_version, validate_notes
+    text = (root / 'changelog.txt').read_text()
+    validate_notes(text, _newest_version(text))
+    return text
+
+
 class ReleaseTests(unittest.TestCase):
     git = PackageSourceTests.git
 
@@ -1199,12 +1206,10 @@ class ReleaseDateStamp(unittest.TestCase):
                 SEPARATOR + 'Version: 0.1.1\nDate: 2026-11-04\nDate: 2026-02-30\n  Info:\n    - Kept.\n')
 
     def test_real_changelog_history_still_passes_note_validation(self):
-        from release_metadata import _newest_version, validate_notes
         root = Path(__file__).resolve().parents[1]
-        text = (root / 'changelog.txt').read_text()
         # Pending section version and date change on a release-branch refresh.
         # Lint against the changelog top, not info.json.
-        validate_notes(text, _newest_version(text))
+        text = check_real_changelog_history(root)
         self.assertIn('Date: 07. 11. 2026\n', text)
         self.assertIn('Date: 08. 10. 2026\n', text)
         self.assertIn('Date: 03. 03. 2021\n', text)
@@ -1238,7 +1243,11 @@ class ReleaseDateStamp(unittest.TestCase):
         self.assertNotEqual(info['version'], changelog_version)
         with self.assertRaisesRegex(ValueError, 'Changelog top version does not match'):
             validate_notes(text, info['version'])
-        validate_notes(text, _newest_version(text))
+        with tempfile.TemporaryDirectory() as tmp:
+            fixture = Path(tmp)
+            (fixture / 'changelog.txt').write_text(text)
+            (fixture / 'info.json').write_text(json.dumps(info))
+            text = check_real_changelog_history(fixture)
         self.assertIn('Date: 07. 11. 2026\n', text)
         self.assertIn('Date: 08. 10. 2026\n', text)
         self.assertIn('Date: 03. 03. 2021\n', text)
