@@ -2,6 +2,7 @@
 """Exercise package source boundaries through the real builder and validator."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -21,7 +22,7 @@ class PackageSourceTests(unittest.TestCase):
         self.root = self.workspace / 'checkout'
         self.root.mkdir()
         (self.root / 'tools').mkdir()
-        for name in ('package.py', 'validate_package.py'):
+        for name in ('package.py', 'write-zip.mjs', 'validate_package.py'):
             shutil.copy(ROOT / 'tools' / name, self.root / 'tools' / name)
         self.sources = {
             'info.json': json.dumps({
@@ -64,6 +65,21 @@ class PackageSourceTests(unittest.TestCase):
         validated = self.tool('validate_package.py')
         with self.subTest(tool='validator'):
             self.assertNotEqual(validated.returncode, 0, validated.stdout)
+
+    def test_reproducible_zip_after_source_timestamp_changes(self):
+        first = self.tool('package.py')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        path, = self.output.glob('*.zip')
+        original = path.read_bytes()
+        for file in self.sources:
+            os.utime(self.root / file, (946684800, 946684800))
+        second = self.tool('package.py')
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(path.read_bytes(), original)
+        with zipfile.ZipFile(path) as archive:
+            for entry in archive.infolist():
+                self.assertEqual(entry.date_time, (2026, 10, 8, 0, 0, 0))
+                self.assertEqual((entry.external_attr >> 16) & 0o777, 0o644)
 
     def test_mod_package_round_trip(self):
         # Exercise this mod's actual entrypoints and existing notices.
