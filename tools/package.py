@@ -6,8 +6,9 @@ import json
 from pathlib import Path, PureWindowsPath
 import re
 import stat
+import shutil
 import subprocess
-import zipfile
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,6 +25,10 @@ def release_source(file):
 
 
 def pack(output):
+    bun = shutil.which('bun')
+    if not bun:
+        version = (ROOT / '.bun-version').read_text().strip()
+        raise SystemExit(f'Install Bun {version} for packaging (see docs/releases.md).')
     info = json.loads(release_source('info.json').read_text())
     # Validate path-defining fields before any archive or checksum is written.
     for key, pattern in [('name', r'[A-Za-z0-9_-]+'), ('version', r'\d+\.\d+\.\d+')]:
@@ -32,23 +37,33 @@ def pack(output):
     name = f'{info["name"]}_{info["version"]}'
     target = output / f'{name}.zip'
     tracked = subprocess.check_output(['git', 'ls-files', '-z'], cwd=ROOT).decode().split('\0')
-    with zipfile.ZipFile(target, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as package:
-        for file in sorted(filter(None, tracked)):
-            relative = Path(file)
-            if relative.parts[0] in {'tests', 'tools', 'docs', 'portal', 'AGENTS.md', 'CONTRIBUTING.md'}:
-                continue
-            if len(relative.parts) >= 2 and relative.parts[:2] == ('changelog', 'unreleased'):
-                continue
-            if any(part.startswith('.') or part in {'build', '__pycache__'} for part in relative.parts):
-                continue
-            source = release_source(file)
-            entry = zipfile.ZipInfo(f'{name}/{file}', date_time=(2026, 10, 8, 0, 0, 0))
-            entry.compress_type = zipfile.ZIP_DEFLATED
-            entry.external_attr = 0o644 << 16
-            package.writestr(entry, source.read_bytes())
-    (output / 'SHA256SUMS').write_text(
-        f'{hashlib.sha256(target.read_bytes()).hexdigest()}  {target.name}\n'
-    )
+    files = []
+    for file in sorted(filter(None, tracked)):
+        relative = Path(file)
+        if relative.parts[0] in {'tests', 'tools', 'docs', 'portal', 'AGENTS.md', 'CONTRIBUTING.md'}:
+            continue
+        if len(relative.parts) >= 2 and relative.parts[:2] == ('changelog', 'unreleased'):
+            continue
+        if any(part.startswith('.') or part in {'build', '__pycache__'} for part in relative.parts):
+            continue
+        release_source(file)
+        files.append(file)
+    manifest = {'root': str(ROOT), 'name': name, 'files': files}
+
+    # Publish the ZIP only when Bun has written the entire archive.
+    with tempfile.TemporaryDirectory(dir=output) as scratch:
+        staged = Path(scratch) / target.name
+        with staged.open('wb') as archive:
+            subprocess.run(
+                [bun, '--no-env-file', '--no-install', '--disable-warning=ExperimentalWarning',
+                 'tools/write-zip.mjs'],
+                input=json.dumps(manifest).encode(), cwd=ROOT, stdout=archive, check=True,
+            )
+        # Finish both writes before publishing either file. Each rename is atomic.
+        checksum = Path(scratch) / 'SHA256SUMS'
+        checksum.write_text(f'{hashlib.sha256(staged.read_bytes()).hexdigest()}  {target.name}\n')
+        staged.replace(target)
+        checksum.replace(output / checksum.name)
     print(target)
     return target
 

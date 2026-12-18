@@ -189,6 +189,8 @@ class RoutingTests(unittest.TestCase):
             (['tools/release-metadata.json'], {'python'}),
             (['changelog/unreleased/fix.txt'], {'package'}),
             (['changelog.txt'], {'package'}),
+            (['.bun-version'], {'python', 'package'}),
+            (['tools/write-zip.mjs'], {'python', 'package'}),
             (['tools/package.py', 'tools/validate_package.py'], {'python', 'package'}),
             (['info.json', 'locale/en/yuoki.cfg', 'graphics/new.png'], {'package'}),
             (['README.md', 'NOTICE', 'graphics/README.md'], {'package'}),

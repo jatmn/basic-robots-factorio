@@ -2,13 +2,21 @@
 """Exercise package source boundaries through the real builder and validator."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zipfile
+import zlib
+
+if __package__:
+    from . import package
+else:
+    import package
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -21,7 +29,8 @@ class PackageSourceTests(unittest.TestCase):
         self.root = self.workspace / 'checkout'
         self.root.mkdir()
         (self.root / 'tools').mkdir()
-        for name in ('package.py', 'validate_package.py'):
+        shutil.copy(ROOT / '.bun-version', self.root)
+        for name in ('package.py', 'write-zip.mjs', 'validate_package.py'):
             shutil.copy(ROOT / 'tools' / name, self.root / 'tools' / name)
         self.sources = {
             'info.json': json.dumps({
@@ -64,6 +73,63 @@ class PackageSourceTests(unittest.TestCase):
         validated = self.tool('validate_package.py')
         with self.subTest(tool='validator'):
             self.assertNotEqual(validated.returncode, 0, validated.stdout)
+
+    def test_missing_bun_explains_prerequisite(self):
+        with patch.object(package, 'ROOT', self.root), patch('shutil.which', return_value=None):
+            with self.assertRaisesRegex(SystemExit, 'Install Bun'):
+                package.pack(self.output)
+
+    def test_archive_is_independent_of_host_deflate(self):
+        # Model another valid encoder using uncompressed DEFLATE blocks.
+        compress = zlib.compressobj
+
+        def alternate(level, *args, **kwargs):
+            return compress(0, *args, **kwargs)
+
+        with patch.object(package, 'ROOT', self.root):
+            original = package.pack(self.output).read_bytes()
+            with patch.object(zlib, 'compressobj', alternate):
+                self.assertEqual(package.pack(self.output).read_bytes(), original)
+
+    def test_checksum_write_failure_preserves_previous_package(self):
+        with patch.object(package, 'ROOT', self.root):
+            target = package.pack(self.output)
+            before = target.read_bytes()
+            checksum = (self.output / 'SHA256SUMS').read_bytes()
+            (self.root / 'data.lua').write_bytes(b'-- updated')
+            with patch.object(Path, 'write_text', side_effect=OSError('disk full')):
+                with self.assertRaisesRegex(OSError, 'disk full'):
+                    package.pack(self.output)
+            self.assertEqual(target.read_bytes(), before)
+            self.assertEqual((self.output / 'SHA256SUMS').read_bytes(), checksum)
+
+    def test_failed_writer_preserves_previous_package(self):
+        first = self.tool('package.py')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        previous = {file.name: file.read_bytes() for file in self.output.iterdir()}
+        writer = self.root / 'tools/write-zip.mjs'
+        writer.write_text('await Bun.stdin.json(); console.log("partial"); process.exit(23);')
+        failed = self.tool('package.py')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('exit status 23', failed.stderr)
+        self.assertEqual(previous, {file.name: file.read_bytes() for file in self.output.iterdir()})
+
+    def test_reproducible_zip_after_source_timestamp_changes(self):
+        with patch.dict(os.environ, TZ='America/Los_Angeles'):
+            first = self.tool('package.py')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        path, = self.output.glob('*.zip')
+        original = path.read_bytes()
+        for file in self.sources:
+            os.utime(self.root / file, (946684800, 946684800))
+        with patch.dict(os.environ, TZ='Asia/Tokyo'):
+            second = self.tool('package.py')
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(path.read_bytes(), original)
+        with zipfile.ZipFile(path) as archive:
+            for entry in archive.infolist():
+                self.assertEqual(entry.date_time, (2026, 10, 8, 0, 0, 0))
+                self.assertEqual((entry.external_attr >> 16) & 0o777, 0o644)
 
     def test_mod_package_round_trip(self):
         # Exercise this mod's actual entrypoints and existing notices.

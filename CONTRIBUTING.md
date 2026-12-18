@@ -1,5 +1,7 @@
 # Contributing
 
+Packaging and release tests require Python 3 and the [pinned Bun release](docs/releases.md).
+
 Use a topic branch and a focused pull request against `main`. Use a Conventional
 Commit title (`fix:`, `feat:`, and so on).
 
