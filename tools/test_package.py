@@ -66,6 +66,17 @@ class PackageSourceTests(unittest.TestCase):
         with self.subTest(tool='validator'):
             self.assertNotEqual(validated.returncode, 0, validated.stdout)
 
+    def test_failed_writer_preserves_previous_package(self):
+        first = self.tool('package.py')
+        self.assertEqual(first.returncode, 0, first.stderr)
+        previous = {file.name: file.read_bytes() for file in self.output.iterdir()}
+        writer = self.root / 'tools/write-zip.mjs'
+        writer.write_text('await Bun.stdin.json(); console.log("partial"); process.exit(23);')
+        failed = self.tool('package.py')
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('exit status 23', failed.stderr)
+        self.assertEqual(previous, {file.name: file.read_bytes() for file in self.output.iterdir()})
+
     def test_reproducible_zip_after_source_timestamp_changes(self):
         first = self.tool('package.py')
         self.assertEqual(first.returncode, 0, first.stderr)
