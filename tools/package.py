@@ -6,6 +6,7 @@ import json
 from pathlib import Path, PureWindowsPath
 import re
 import stat
+import shutil
 import subprocess
 import tempfile
 
@@ -24,6 +25,10 @@ def release_source(file):
 
 
 def pack(output):
+    bun = shutil.which('bun')
+    if not bun:
+        version = (ROOT / '.bun-version').read_text().strip()
+        raise SystemExit(f'Install Bun {version} for packaging (see docs/releases.md).')
     info = json.loads(release_source('info.json').read_text())
     # Validate path-defining fields before any archive or checksum is written.
     for key, pattern in [('name', r'[A-Za-z0-9_-]+'), ('version', r'\d+\.\d+\.\d+')]:
@@ -43,20 +48,22 @@ def pack(output):
             continue
         release_source(file)
         files.append(file)
-    manifest = {'name': name, 'files': files}
+    manifest = {'root': str(ROOT), 'name': name, 'files': files}
 
     # Publish the ZIP only when Bun has written the entire archive.
     with tempfile.TemporaryDirectory(dir=output) as scratch:
         staged = Path(scratch) / target.name
         with staged.open('wb') as archive:
             subprocess.run(
-                ['bun', '--no-env-file', '--no-install', 'tools/write-zip.mjs'],
+                [bun, '--no-env-file', '--no-install', '--disable-warning=ExperimentalWarning',
+                 'tools/write-zip.mjs'],
                 input=json.dumps(manifest).encode(), cwd=ROOT, stdout=archive, check=True,
             )
+        # Finish both writes before publishing either file. Each rename is atomic.
+        checksum = Path(scratch) / 'SHA256SUMS'
+        checksum.write_text(f'{hashlib.sha256(staged.read_bytes()).hexdigest()}  {target.name}\n')
         staged.replace(target)
-    (output / 'SHA256SUMS').write_text(
-        f'{hashlib.sha256(target.read_bytes()).hexdigest()}  {target.name}\n'
-    )
+        checksum.replace(output / checksum.name)
     print(target)
     return target
 
